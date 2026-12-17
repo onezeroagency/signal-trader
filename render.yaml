@@ -1,0 +1,40 @@
+# Render Blueprint: Telegram signal listener + Bybit auto-trader (shadow mode until cutover).
+# Frankfurt is REQUIRED: Bybit blocks US IPs.
+services:
+  - type: worker
+    name: signal-trader-worker
+    runtime: python
+    region: frankfurt
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: bash supervisor.sh
+    autoDeploy: false
+    disk:
+      name: signal-trader-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: LISTENER_DRY
+        value: "1"
+      - key: LISTENER_CONN_PATHS
+        value: "ws,direct"
+      - key: TG_LISTENER_DATA
+        value: "/var/data/telegram"
+      - key: TG_BYBIT_DIR
+        value: "/var/data/bybit"
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: TG_API_ID
+        sync: false
+      - key: TG_API_HASH
+        sync: false
+      - key: TG_STRING_SESSION
+        sync: false
+      - key: BYBIT_API_KEY
+        sync: false
+      - key: BYBIT_API_SECRET
+        sync: false
+      - key: SIGNAL_WEBHOOK_URL
+        sync: false
+      - key: SIGNAL_WEBHOOK_SECRET
+        sync: false

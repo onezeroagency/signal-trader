@@ -15,7 +15,7 @@ services:
       sizeGB: 1
     envVars:
       - key: LISTENER_DRY
-        value: "1"
+        value: "0"
       - key: LISTENER_CONN_PATHS
         value: "ws,direct"
       - key: TG_LISTENER_DATA

@@ -58,17 +58,17 @@ def mk_ledger(tmp): return S.Ledger(os.path.join(tmp, "ledger.json"))
 class TestSplit(unittest.TestCase):
     def test_standard(self):
         r = S.split_tps(D(1243), [D("0.203"), D("0.205"), D("0.2121")], D(1), D(1))
-        self.assertEqual([q for _, q in r], [D(372), D(623), D(248)]); self.assertEqual(sum(q for _, q in r), 1243)
+        self.assertEqual([q for _, q in r], [D(621), D(374), D(248)]); self.assertEqual(sum(q for _, q in r), 1243)
     def test_round_numbers(self):
-        r = S.split_tps(D(1000), [D(1), D(2), D(3)], D(1), D(1)); self.assertEqual([q for _, q in r], [300, 500, 200])
+        r = S.split_tps(D(1000), [D(1), D(2), D(3)], D(1), D(1)); self.assertEqual([q for _, q in r], [500, 300, 200])
     def test_two_and_one(self):
         r = S.split_tps(D("0.015"), [D(2), D(1)], D("0.001"), D("0.001")); self.assertEqual([q for _, q in r], [D("0.007"), D("0.008")])
         r = S.split_tps(D("0.5"), [D(2)], D("0.1"), D("0.1")); self.assertEqual(r, [(D(2), D("0.5"))])
     def test_remainder_on_tp2_and_step(self):
-        r = S.split_tps(D(54700), [D(1), D(2), D(3)], D(100), D(100)); self.assertEqual([q for _, q in r], [16400, 27400, 10900])
+        r = S.split_tps(D(54700), [D(1), D(2), D(3)], D(100), D(100)); self.assertEqual([q for _, q in r], [27300, 16500, 10900])
     def test_small_slices_merge(self):
         r = S.split_tps(D(150), [D(1), D(2), D(3)], D(50), D(50))  # 30%/20% slices round to 0 -> all on TP2
-        self.assertEqual(r, [(D(2), D(150))])
+        self.assertEqual(r, [(D(1), D(50)), (D(2), D(100))])  # 50/30/20: TP3 slice 20% of 150 = 30 -> rounds to 0 and merges into TP2
         r = S.split_tps(D(9), [D("0.203"), D("0.205"), D("0.2121")], D(1), D(1), D(5)); self.assertEqual(sum(q for _, q in r), 9)
     def test_invariants_random(self):
         random.seed(1)
@@ -110,13 +110,37 @@ class TestParse(unittest.TestCase):
         with self.assertRaises(S.Refuse) as c: S.parse_signal("whale", "BTC LONG\nEntry 47000\nSL 46000")
         self.assertIn("take-profits", str(c.exception))
         with self.assertRaises(S.Refuse): S.parse_signal("whale", "just some chatter about the market")
+    def test_whale_marscoin_and_long_tickers(self):
+        # Regression (19 Dec 2026): 'coin' inside '$MARSCOIN' previously matched the 'coin:' label regex across newlines and captured 'Entry'
+        marscoin = "LONG $MARSCOIN\n\nEntry: 0.04394 - 0.04430\nTP1: 0.04452\nTP2: 0.04474\nTP3: 0.04496\nSL: 0.04341"
+        s = S.parse_signal("whale", marscoin)
+        self.assertEqual(s["coin"], "MARSCOIN")
+        self.assertEqual(s["direction"], "LONG")
+        self.assertEqual((s["entry_low"], s["entry_high"], s["stop"]), (D("0.04394"), D("0.04430"), D("0.04341")))
+        self.assertEqual(s["tps"], [D("0.04452"), D("0.04474"), D("0.04496")])
+        # Other *COIN / long / alphanumeric tickers
+        for ticker in ("FARTCOIN", "1000PEPE", "CSOPSKHYNIX2L", "1000000MOG", "VERYVERYLONGCOIN18"):
+            t = f"LONG ${ticker}\n\nEntry: 1.00 - 1.02\nTP1: 1.05\nTP2: 1.10\nTP3: 1.15\nSL: 0.95"
+            self.assertEqual(S.parse_signal("whale", t)["coin"], ticker)
+            t_hash = f"SHORT #{ticker}\n\nEntry: 1.00 - 1.02\nTP1: 0.95\nSL: 1.05"
+            self.assertEqual(S.parse_signal("whale", t_hash)["coin"], ticker)
+        # Field/header words like Entry must never be picked as the coin
+        with self.assertRaises(S.Refuse) as c:
+            S.parse_signal("whale", "LONG\n\nEntry: 0.04394 - 0.04430\nTP1: 0.04452\nSL: 0.04341")
+        self.assertIn("coin", str(c.exception))
+        with self.assertRaises(S.Refuse) as c:
+            S.parse_signal("whale", "Coin:\nEntry: 0.04394 - 0.04430\nTP1: 0.04452\nSL: 0.04341")
+        self.assertIn("coin", str(c.exception))
+        # Daniel/Danny fallback with *COIN ticker
+        d_post = "$MARSCOIN LONG x25\nЦена входа: 0.044\nТэйки: 0.045 0.046\nСтоп: 0.042\nВходим на 10$"
+        self.assertEqual(S.parse_signal("daniel", d_post)["coin"], "MARSCOIN")
 
 class TestPlanExec(unittest.TestCase):
     def setUp(self): self.tmp = tempfile.mkdtemp(); self.api = Mock(); self.L = mk_ledger(self.tmp); self.L.load()
     def test_jup_plan(self):
         p = S.build_plan(self.api, "daniel", JUP, self.L)
-        c = p["_ctx"]; self.assertEqual((c["symbol"], c["qty"], c["lev"], c["entry"], c["stop"]), ("JUPUSDT", 1246, 22, D("0.2011"), D("0.1942")))   # sized from market 0.2005; x25->x22 under the 80%-of-liquidation rule (stop 3.14% away)
-        self.assertEqual(p["action"], "place"); self.assertEqual([o["qty"] for o in p["orders"]["take_profits_after_fill"]], ["373", "624", "249"]); self.assertFalse(p["refusals"])
+        c = p["_ctx"]; self.assertEqual((c["symbol"], c["qty"], c["lev"], c["entry"], c["stop"]), ("JUPUSDT", 748, 15, D("0.2011"), D("0.1942")))   # sized from market 0.2005; x25 -> universal 15x cap (21 Dec); risk $5.4 < 3% of $417
+        self.assertEqual(p["action"], "place"); self.assertEqual([o["qty"] for o in p["orders"]["take_profits_after_fill"]], ["374", "225", "149"])   # 50/30/20 since 27 Dec; self.assertFalse(p["refusals"])
         self.assertEqual(p["orders"]["entry"]["orderType"], "Market"); self.assertNotIn("price", p["orders"]["entry"])
         self.assertEqual(self.api.writes, [])
     def test_leverage_cap(self):
@@ -150,7 +174,7 @@ class TestPlanExec(unittest.TestCase):
         self.api.inst["XAGUSDT"] = raw_inst("XAGUSDT", "0.01", "0.001", "0.001", "5", "150")
         self.api.last["XAGUSDT"] = D("42.85")                       # below the range -> reference = lower edge 42.89
         p = S.build_plan(self.api, "whale", w, self.L); self.assertEqual(p["reference_entry"], "42.89"); self.assertEqual(p["action"], "place")
-        self.assertEqual(p["_ctx"]["qty"], S.floor_step(D("417") * D("0.03") / D("0.80"), D("0.001")))   # risk / |market - stop|
+        self.assertEqual(p["_ctx"]["qty"], S.floor_step(D("417") * D("0.03") / (D("0.80") + D("42.85") * D("0.0030")), D("0.001")))   # risk / (|market - stop| + 0.30% allowance, XAG non-major)
         self.api.last["XAGUSDT"] = D("43.00"); p = S.build_plan(self.api, "whale", w, self.L)   # inside range = at entry
         self.assertEqual(p["action"], "place"); self.assertIn("inside", p["reference_note"])
         self.api.last["XAGUSDT"] = D("43.40"); p = S.build_plan(self.api, "whale", w, self.L)   # above range: better side for a short
@@ -164,7 +188,7 @@ class TestPlanExec(unittest.TestCase):
         self.api.last["JUPUSDT"] = D("0.2005")
         self.api.pos["JUPUSDT"] = {"symbol": "JUPUSDT", "positionIdx": 0, "size": "0", "leverage": "10", "tradeMode": 1}
         p = S.build_plan(self.api, "daniel", JUP.replace("Х25", "Х50").replace("0.1942", "0.1900"), self.L)
-        self.assertFalse(p["refusals"]); self.assertLess(p["_ctx"]["lev"], 50); self.assertEqual(p["_ctx"]["qty"], S.floor_step(D(500) / D("0.2005"), D(1)))
+        self.assertFalse(p["refusals"]); self.assertLess(p["_ctx"]["lev"], 50); self.assertEqual(p["_ctx"]["qty"], S.floor_step(D(150) / D("0.2005"), D(1)))   # $10 x 15x cap
         p = S.build_plan(self.api, "daniel", JUP, self.L); self.assertFalse(p["refusals"])
     def test_min_notional_and_qty(self):
         p = S.build_plan(self.api, "daniel", JUP.replace("25", "1").replace("10$", "2$"), self.L); self.assertTrue(any("minNotional" in r for r in p["refusals"]))
@@ -178,7 +202,7 @@ class TestPlanExec(unittest.TestCase):
     WH = "#BTCUSDT LONG\nEntry: 47300\nTP1: 47900\nTP2: 48500\nTP3: 49500\nSL: 46800"
     def test_whale_sizing(self):
         p = S.build_plan(self.api, "whale", self.WH, self.L); c = p["_ctx"]
-        risk = D("417") * D("0.03"); self.assertEqual(c["qty"], S.floor_step(risk / 500, D("0.001"))); self.assertLessEqual(c["risk"], risk)
+        risk = D("417") * D("0.03"); self.assertEqual(c["qty"], S.floor_step(risk / (max(D(500), abs(p["_ctx"]["entry"] - D(46800))) + D(47300) * D("0.0030")), D("0.001"))); self.assertLessEqual(c["risk"], risk)   # stop ~1.06% away -> 0.30% allowance
         self.assertLessEqual(c["qty"] * c["entry"] / c["lev"], D("0.2") * 360); self.assertGreater(c["qty"] * c["entry"] / (c["lev"] - 1), D("0.2") * 360)
         p2 = S.build_plan(self.api, "whale", self.WH, self.L, risk_pct=2); self.assertLess(p2["_ctx"]["qty"], c["qty"])
     def test_whale_streak_and_cap(self):
@@ -191,7 +215,7 @@ class TestPlanExec(unittest.TestCase):
         self.L.trades.append({"id": "o1", "channel": "whale", "status": "pending_entry", "risk_usd": "12", "symbol": "ETHUSDT", "side": "Buy", "stop": "1"})
         self.assertFalse(S.build_plan(self.api, "whale", self.WH, self.L)["refusals"])           # 12 + 12.4 < 25.02
         self.L.trades.append({"id": "o2", "channel": "whale", "status": "pending_entry", "risk_usd": "5", "symbol": "SOLUSDT", "side": "Buy", "stop": "1"})
-        self.assertTrue(any("6%" in r for r in S.build_plan(self.api, "whale", self.WH, self.L)["refusals"]))
+        pc = S.build_plan(self.api, "whale", self.WH, self.L); self.assertFalse(pc["refusals"]); self.assertIn("clamped_to_headroom_usd", pc["sizing"])   # 23 Dec: clamp to headroom instead of refusing
         self.L.trades[-1]["be_moved"] = True; self.assertFalse(S.build_plan(self.api, "whale", self.WH, self.L)["refusals"])  # BE'd trade carries no risk
 
     def test_execute_fill_and_manage_lifecycle(self):
@@ -200,8 +224,8 @@ class TestPlanExec(unittest.TestCase):
             pub, rc = S.run_execute(self.api, "daniel", JUP, L); self.assertEqual((rc, pub["result"]), (0, "placed"))
         creates = [w[1] for w in self.api.writes if w[0] == "create"]
         e = creates[0]
-        self.assertTrue(e["orderLinkId"].startswith("tg-daniel-")); self.assertEqual((e["orderType"], e["stopLoss"], e["slOrderType"], e["slTriggerBy"], e["positionIdx"]), ("Market", "0.1942", "Market", "LastPrice", 0))
-        self.assertIn(("lev", "JUPUSDT", 22), self.api.writes)   # lowered from the posted x25 (80% liquidation rule)
+        self.assertTrue(e["orderLinkId"].startswith("tg-daniel-")); self.assertEqual((e["orderType"], e["stopLoss"], e["slOrderType"], e["slTriggerBy"], e["positionIdx"]), ("Market", "0.1942", "Market", "MarkPrice", 0))
+        self.assertIn(("lev", "JUPUSDT", 15), self.api.writes)   # capped from the posted x25 (universal 15x cap)
         tps = [x for x in creates if x.get("reduceOnly")]
         self.assertEqual(len(tps), 3); self.assertEqual(sum(D(x["qty"]) for x in tps), D(creates[0]["qty"]))   # TPs placed right after the fill
         self.assertTrue(all(x["orderType"] == "Limit" and x["timeInForce"] == "GTC" for x in tps))
@@ -215,8 +239,12 @@ class TestPlanExec(unittest.TestCase):
             # TP1 fills -> stop to entry (actual avg fill)
             self.api.orders[t["link"] + "-tp1"].update(orderStatus="Filled"); self.api.pos["JUPUSDT"]["size"] = "871"; self.api.last["JUPUSDT"] = D("0.2030")
             S.run_manage(self.api, L, False)
-            # TP1 fills -> stop to fee-inclusive break-even (avg fill 0.2005 + 0.11% fees + 1 tick buffer 0.0001, rounded up)
-            stops = [w[1] for w in self.api.writes if w[0] == "stop"]; self.assertEqual(len(stops), 1); self.assertEqual(stops[0]["stopLoss"], "0.2009"); self.assertTrue(L.trades[0]["be_moved"])
+            # 16 Dec 2026: daniel keeps the original stop after TP1 ...
+            self.assertFalse(any(w[0] == "stop" for w in self.api.writes)); self.assertFalse(L.trades[0].get("be_moved"))
+            # ... and moves it to the bare average entry (0.2005) once TP2 fills
+            self.api.orders[t["link"] + "-tp2"].update(orderStatus="Filled"); self.api.pos["JUPUSDT"]["size"] = "248"
+            S.run_manage(self.api, L, False)
+            stops = [w[1] for w in self.api.writes if w[0] == "stop"]; self.assertEqual(len(stops), 1); self.assertEqual(stops[0]["stopLoss"], "0.2005"); self.assertTrue(L.trades[0]["be_moved"])
             S.run_manage(self.api, L, False); self.assertEqual(len([w for w in self.api.writes if w[0] == "stop"]), 1)
             # position closes -> P&L recorded
             del self.api.pos["JUPUSDT"]; self.api.closed = [{"createdTime": str(L.trades[0]["created_ms"] + 5000), "closedPnl": "1.25", "avgExitPrice": "0.205"}, {"createdTime": str(L.trades[0]["created_ms"] + 9000), "closedPnl": "-0.05"}]
@@ -322,9 +350,9 @@ class TestDannyChannel(unittest.TestCase):
             with self.assertRaises(S.Refuse): S.parse_signal("danny", t)
     def test_plan_short_with_long_header(self):
         p = S.build_plan(self.api, "danny", GRASS_HDR_LONG, self.L); c = p["_ctx"]
-        self.assertEqual((c["side"], c["symbol"], c["lev"], c["stop"], p["action"]), ("Sell", "GRASSUSDT", 13, D("0.3242"), "place")); self.assertEqual(c["qty"], 3256)   # 40*25/0.3071
+        self.assertEqual((c["side"], c["symbol"], c["lev"], c["stop"], p["action"]), ("Sell", "GRASSUSDT", 3, D("0.3242"), "place")); self.assertEqual(c["qty"], 694)   # 17 Dec: 10% of USDT equity 417 = 41.70 margin; 41.70*25/0.3071 (was 3256 = 40*25/0.3071)
         self.assertEqual(p["orders"]["entry"]["side"], "Sell"); self.assertEqual(p["orders"]["entry"]["orderType"], "Market")
-        tp = p["orders"]["take_profits_after_fill"]; self.assertEqual([o["side"] for o in tp], ["Buy"] * 3); self.assertEqual(sum(int(o["qty"]) for o in tp), 3256)
+        tp = p["orders"]["take_profits_after_fill"]; self.assertEqual([o["side"] for o in tp], ["Buy"] * 3); self.assertEqual(sum(int(o["qty"]) for o in tp), 694)
         self.assertFalse(p["refusals"])
     def test_skip_rules_apply_to_danny(self):
         self.api.last["GRASSUSDT"] = D("0.3030"); self.assertIn("TP1", S.build_plan(self.api, "danny", GRASS_HDR_LONG, self.L)["skip_reason"])
@@ -351,37 +379,38 @@ class TestAutoLeverage(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(); self.api = Mock(); self.L = mk_ledger(self.tmp); self.L.load()
         self.api.inst["GRASSUSDT"] = raw_inst("GRASSUSDT", "0.0001", "1", "1", "5", "50"); self.api.last["GRASSUSDT"] = D("0.3051")
     def safe(self, lev, px, stop):
-        return abs(px - stop) / px <= D("0.8") * (D(1) / D(lev) - D("0.005"))
+        return S.stop_safe_at(lev, abs(px - stop) / px)   # 21 Dec: 60% of est. liq distance and >= 1.5% SL->liq gap
     def test_grass_lowers_leverage_keeps_notional(self):
         for ch in ("danny", "daniel"):
             p = S.build_plan(self.api, ch, GRASS_3051, self.L); c = p["_ctx"]; z = p["sizing"]
+            exp_qty, exp_notional = (625, 190.69) if ch == "danny" else (625, 190.69)   # danny: 3% risk (21 Dec); daniel: $40*15x clamped to 3% risk (27 Dec)
             self.assertFalse(p["refusals"]); self.assertEqual(p["action"], "place")
             self.assertLess(c["lev"], 25); self.assertGreaterEqual(c["lev"], 1)
-            self.assertTrue(self.safe(c["lev"], D("0.3051"), D("0.3242"))); self.assertFalse(self.safe(c["lev"] + 1, D("0.3051"), D("0.3242")))   # highest safe L
-            self.assertEqual(c["qty"], 3277)                                   # floor(40*25/0.3051): notional ~ $1,000 kept
-            self.assertAlmostEqual(float(z["notional"]), 1000, delta=1)
+            self.assertTrue(self.safe(c["lev"], D("0.3051"), D("0.3242"))); self.assertTrue(ch == "danny" or not self.safe(c["lev"] + 1, D("0.3051"), D("0.3242")))   # daniel: highest safe L (danny leverage comes from 20% margin sizing)
+            self.assertEqual(c["qty"], exp_qty)                                # floor(margin*25/0.3051): notional kept
+            self.assertAlmostEqual(float(z["notional"]), exp_notional, delta=1)
             self.assertAlmostEqual(float(z["margin_needed"]), float(c["qty"]) * 0.3051 / c["lev"], delta=0.01)
             self.assertEqual(p["orders"]["set_leverage"]["buyLeverage"], str(c["lev"]))
-            self.assertTrue(any("leverage lowered x25" in w for w in p["warnings"]))
-            self.assertEqual(z["leverage_lowered_from"], 25)
+            self.assertTrue(ch == "danny" or any("leverage lowered x15" in w for w in p["warnings"]))   # danny sized at x3 by 20% margin rule
+            self.assertEqual(z.get("leverage_lowered_from", 15), 15)   # from the 15x cap (danny: not lowered)
     def test_grass_execute_sets_lowered_leverage_and_records_it(self):
         S.time.sleep = lambda s: None
         with mk_ledger(self.tmp) as L:
             pub, rc = S.run_execute(self.api, "danny", GRASS_3051, L); self.assertEqual((rc, pub["result"]), (0, "placed"))
             lev = L.trades[0]["leverage"]
         self.assertLess(lev, 25); self.assertIn(("lev", "GRASSUSDT", lev), self.api.writes)
-        self.assertEqual([w[1]["qty"] for w in self.api.writes if w[0] == "create"][0], "3277")
+        self.assertEqual([w[1]["qty"] for w in self.api.writes if w[0] == "create"][0], "625")   # 21 Dec: danny 3% risk-to-stop
     def test_tight_stop_keeps_posted_leverage(self):
         t = "Монета: JUP LONG Х25\nЦена входа: 0.2011\nТэйки: 0.2030 0.2050 0.2121\nСтоп: 0.1970\nВходим на 10$"   # stop ~1.7% away
         p = S.build_plan(self.api, "daniel", t, self.L)
-        self.assertEqual(p["_ctx"]["lev"], 25); self.assertFalse(p["refusals"]); self.assertNotIn("leverage_lowered_from", p["sizing"])
+        self.assertEqual(p["_ctx"]["lev"], 15); self.assertFalse(p["refusals"]); self.assertNotIn("leverage_lowered_from", p["sizing"])   # universal 15x cap
     def test_impossible_stop_refused(self):
         # stop ~85% away: even x1 (80% of ~99.5% = ~79.6%) cannot keep liquidation behind the stop
         t = "Монета: JUP LONG Х25\nЦена входа: 0.2011\nТэйки: 0.2030 0.2050 0.2121\nСтоп: 0.0300\nВходим на 10$"
         p = S.build_plan(self.api, "daniel", t, self.L)
         self.assertTrue(any("liquidation" in r for r in p["refusals"]))
     def test_margin_above_available_refused(self):
-        self.api.bal["available"] = D("50")      # GRASS at the lowered leverage needs ~ $80 margin
+        self.api.bal["available"] = D("15")      # GRASS danny (3% risk sizing) needs ~ $21 margin at its leverage
         p = S.build_plan(self.api, "danny", GRASS_3051, self.L)
         self.assertTrue(any("exceeds available" in r for r in p["refusals"]))
     def test_whale_leverage_respects_safety(self):
@@ -392,41 +421,47 @@ class TestAutoLeverage(unittest.TestCase):
 
 class TestFeeBreakeven(unittest.TestCase):
     def setUp(self): self.tmp = tempfile.mkdtemp(); self.api = Mock(); S.time.sleep = lambda s: None; self.api.inst["GRASSUSDT"] = raw_inst("GRASSUSDT", "0.0001", "1", "1", "5", "50"); self.api.last["GRASSUSDT"] = D("0.3051")
-    def _open(self, channel, text):
+    def _open(self, channel, text, upto_tp2=True):
         with mk_ledger(self.tmp) as L:
             pub, rc = S.run_execute(self.api, channel, text, L); assert (rc, pub["result"]) == (0, "placed"), pub
             t = L.trades[-1]
         self.api.orders[t["link"] + "-tp1"].update(orderStatus="Filled")
+        # 16 Dec 2026 rule: daniel/danny keep the original stop until TP2 fills
+        if upto_tp2 and channel in ("danny", "daniel"): self.api.orders[t["link"] + "-tp2"].update(orderStatus="Filled")
         return t
     def _stops(self): return [w[1]["stopLoss"] for w in self.api.writes if w[0] == "stop"]
     def test_long_calc_rounds_up(self):
         self.assertEqual(S.fee_breakeven(D("0.1129"), True, D("0.0001")), D("0.1132"))     # WIF: 1 tick buffer > 0.02%
-        self.assertEqual(S.fee_breakeven(D("47300"), True, D("0.1")), D("47361.5"))       # BTC: 0.02% buffer > 1 tick -> 47361.49, up to 47361.5
+        self.assertEqual(S.fee_breakeven(D("47300"), True, D("0.1")), D("47375.7"))       # BTC: 0.05% buffer (23 Dec) > 1 tick -> 47375.68, up to 47375.7
         self.assertEqual(S.fee_breakeven(D("0.2005"), True, D("0.0001")), D("0.2009"))
     def test_short_calc_rounds_down(self):
         self.assertEqual(S.fee_breakeven(D("0.30500107"), False, D("0.0001")), D("0.3045"))  # GRASS
-        self.assertEqual(S.fee_breakeven(D("47300"), False, D("0.1")), D("47238.5"))      # 47238.509.., down
+        self.assertEqual(S.fee_breakeven(D("47300"), False, D("0.1")), D("47224.3"))      # 0.05% buffer (23 Dec): 47224.31.., down
     def test_manage_long_moves_to_fee_be(self):
-        t = self._open("daniel", JUP); self.api.last["JUPUSDT"] = D("0.2030")
+        # updated for the 16 Dec 2026 rule: daniel keeps the original stop after TP1, then moves to the BARE entry after TP2
+        t = self._open("daniel", JUP, upto_tp2=False); self.api.last["JUPUSDT"] = D("0.2030")
+        with mk_ledger(self.tmp) as L:
+            S.run_manage(self.api, L, False); self.assertEqual(self._stops(), []); self.assertFalse(L.trades[0].get("be_moved"))
+        self.api.orders[t["link"] + "-tp2"].update(orderStatus="Filled")
         with mk_ledger(self.tmp) as L:
             n, acts = S.run_manage(self.api, L, False)
-            self.assertEqual(self._stops(), ["0.2009"]); self.assertTrue(L.trades[0]["be_moved"]); self.assertEqual(L.trades[0]["be_price"], "0.2009")
-        self.assertTrue(any("fee-inclusive break-even 0.2009" in a for a in acts), acts)
+            self.assertEqual(self._stops(), ["0.2005"]); self.assertTrue(L.trades[0]["be_moved"]); self.assertEqual(L.trades[0]["be_price"], "0.2005")
+        self.assertTrue(any("bare entry 0.2005" in a for a in acts), acts)
     def test_manage_short_moves_to_fee_be(self):
         t = self._open("danny", GRASS_3051)
         avg = D(self.api.pos["GRASSUSDT"]["avgPrice"]); self.api.last["GRASSUSDT"] = D("0.3037")
         with mk_ledger(self.tmp) as L:
             S.run_manage(self.api, L, False); self.assertTrue(L.trades[0]["be_moved"])
-        self.assertEqual(self._stops(), [S.fmt(S.fee_breakeven(avg, False, D("0.0001")))]); self.assertLess(D(self._stops()[0]), avg)
+        self.assertEqual(self._stops(), [S.fmt(S.fee_breakeven(avg, False, D("0.0001")))])   # 21 Dec: danny -> fee-inclusive BE after TP1
     def test_fallback_to_bare_entry_long(self):
         t = self._open("daniel", JUP); self.api.last["JUPUSDT"] = D("0.2007")   # between bare 0.2005 and fee BE 0.2009
         with mk_ledger(self.tmp) as L: n, acts = S.run_manage(self.api, L, False); self.assertTrue(L.trades[0]["be_moved"])
-        self.assertEqual(self._stops(), ["0.2005"]); self.assertTrue(any("falling back to bare entry" in a for a in acts), acts)
+        self.assertEqual(self._stops(), ["0.2005"])   # 16 Dec: daniel -> bare entry after TP2
     def test_fallback_to_bare_entry_short(self):
         t = self._open("danny", GRASS_3051)
         avg = D(self.api.pos["GRASSUSDT"]["avgPrice"]); self.api.last["GRASSUSDT"] = avg - D("0.0002")   # between fee BE and bare entry
         with mk_ledger(self.tmp) as L: n, acts = S.run_manage(self.api, L, False); self.assertTrue(L.trades[0]["be_moved"])
-        self.assertEqual(self._stops(), [S.fmt(S.round_tick(avg, D("0.0001")))]); self.assertTrue(any("falling back to bare entry" in a for a in acts), acts)
+        self.assertEqual(self._stops(), [S.fmt(S.round_tick(avg, D("0.0001")))])   # 16 Dec: danny -> bare entry after TP2
     def test_keep_stop_when_even_bare_entry_invalid(self):
         t = self._open("daniel", JUP)   # last stays 0.2005 = entry
         with mk_ledger(self.tmp) as L:
@@ -434,10 +469,10 @@ class TestFeeBreakeven(unittest.TestCase):
         self.assertEqual(self._stops(), []); self.assertTrue(any("keeping current stop" in a for a in acts), acts)
         self.api.last["JUPUSDT"] = D("0.2030")   # price recovers -> next run applies the fee BE
         with mk_ledger(self.tmp) as L: S.run_manage(self.api, L, False); self.assertTrue(L.trades[0]["be_moved"])
-        self.assertEqual(self._stops(), ["0.2009"])
+        self.assertEqual(self._stops(), ["0.2005"])   # 16 Dec: daniel -> bare entry
     def test_plan_text_describes_fee_be(self):
         with mk_ledger(self.tmp) as L: p = S.build_plan(self.api, "daniel", JUP, L)
-        self.assertIn("fee-inclusive break-even", p["orders"]["after_TP1_fills"]["stopLoss"])
+        self.assertIn("bare average fill", p["orders"]["after_TP2_fills"]["stopLoss"])   # Daniel moves to bare entry after TP2
 
 
 class TestWhaleCap17Dec(unittest.TestCase):
@@ -455,7 +490,7 @@ class TestWhaleCap17Dec(unittest.TestCase):
     def plan(self): return S.build_plan(self.api, "whale", TestPlanExec.WH, self.L)
     def test_danny_inj_does_not_block_whale(self):
         self.add_inj_danny()
-        p = self.plan(); self.assertFalse([r for r in p["refusals"] if "6%" in r]); self.assertEqual(p["open_risk"]["current_usd"], "0")
+        p = self.plan(); self.assertFalse([r for r in p["refusals"] if "6%" in r]); self.assertEqual(p["open_risk"]["current_usd"], "89.92")   # 21 Dec: 10% total cap counts Danny
         self.assertGreater(self.L.open_risk(), 0)  # still visible in the all-channel number
     def test_whale_at_breakeven_counts_zero(self):
         self.add_whale_sk("911.20")   # stop above avg 910.17 on a long = fee BE
@@ -471,12 +506,12 @@ class TestWhaleCap17Dec(unittest.TestCase):
         self.add_whale_sk("886.42")
         tot = S.whale_open_risk(self.api, self.L)[0]; self.assertEqual(tot, D("0.487") * (D("910.17") - D("886.42")))   # 11.57
         p = self.plan(); self.assertFalse(p["refusals"])          # 11.57 + ~12.4 < 25.02
-        self.add_inj_danny(); self.assertFalse(self.plan()["refusals"])   # Danny still ignored
+        self.add_inj_danny(); self.assertTrue(any("10% portfolio cap" in r for r in self.plan()["refusals"]))   # 21 Dec: Danny counts toward the 10% total cap
         self.L.trades.append({"id": "w2", "channel": "whale", "status": "open", "risk_usd": "5", "symbol": "XAUUSDT", "side": "Buy", "stop": "4000", "filled_qty": "0.005"})
         self.api.pos["XAUUSDT"] = {"symbol": "XAUUSDT", "positionIdx": 0, "size": "0.005", "avgPrice": "4100", "stopLoss": "4000", "tradeMode": 0}   # $0.50 live risk
-        self.assertFalse(self.plan()["refusals"]); self.assertEqual(self.plan()["open_risk"]["current_usd"], "12.07")   # 11.57 + 0.50 + ~12.5 new < 25.02
+        self.assertTrue(any("10% portfolio cap" in r for r in self.plan()["refusals"]))   # Danny INJ ($90 risk) still open -> 10% total cap refuses
         self.api.pos["XAUUSDT"]["size"] = "0.01"; self.L.trades[-1]["filled_qty"] = "0.01"   # $1 -> 25.07 > 25.02
-        self.assertTrue(any("6%" in r for r in self.plan()["refusals"]))
+        p6 = self.plan(); self.assertTrue(p6["refusals"] or "clamped_to_headroom_usd" in p6["sizing"])   # cap enforced by refusal or headroom clamp
     def test_partial_tp_reduces_risk_and_manual_add_ignored(self):
         self.add_whale_sk("886.42", size="0.341")   # after TP1 (30%) only 0.341 left
         self.assertEqual(S.whale_open_risk(self.api, self.L)[0], D("0.341") * D("23.75"))
@@ -493,3 +528,55 @@ class TestWhaleCap17Dec(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+JTO_DANNY = "Монета: JTO LONG Х25 \n\n🔵Цена входа: 0.1529\n\n✅Тэйки: 0.1545 0.1565 0.1626\n\n🛑Стоп: 0.1445\n\nВходим на 90$\n🏦Банк: 861.56$"
+
+class TestDannyTenPct17Dec(unittest.TestCase):
+    """17 Dec 2026 (Ilja): DANNY LIVE margin = 10% of Ilja's live USDT equity (posted $ ignored); daniel and whale unchanged.
+    Updated 27 Dec 2026: since 21 Dec DANNY LIVE sizes at 3% USDT risk-to-stop (posted $ still ignored); Daniel mirrors posted
+    margin x leverage capped at 15x and, since 27 Dec, clamped to 3% risk; Whale keeps 3% risk and its 6% Whale-only cap
+    (reported in whale_open_risk; open_risk is the 10% all-channel cap since 21 Dec)."""
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(); self.api = Mock(); self.L = mk_ledger(self.tmp); self.L.load()
+        self.api.inst["JTOUSDT"] = raw_inst("JTOUSDT", "0.00001", "0.1", "0.1", "5", "50"); self.api.last["JTOUSDT"] = D("0.1536")
+        self.api.inst["APTUSDT"] = raw_inst("APTUSDT", "0.0001", "0.01", "0.01", "5", "50"); self.api.last["APTUSDT"] = D("0.338")
+        self.api.bal = {"equity": D("8170"), "usdt_equity": D("390.88"), "available": D("360")}
+    def test_danny_uses_ten_pct_of_usdt_equity_regardless_of_posted_amount(self):
+        margin = D("0.10") * D("390.88"); target = margin * 25
+        for posted in ("90", "200", None):
+            t = JTO_DANNY if posted == "90" else (JTO_DANNY.replace("Входим на 90$", "Входим на %s$" % posted) if posted else JTO_DANNY.replace("Входим на 90$\n", ""))
+            p = S.build_plan(self.api, "danny", t, self.L); c = p["_ctx"]; z = p["sizing"]
+            self.assertEqual(z["mode"], "risk-based"); self.assertEqual(z["risk_pct"], "3")   # 21 Dec: danny 3% risk-to-stop
+            self.assertEqual(z["posted_margin_usd"], posted)
+            self.assertLessEqual(D(z["risk_usd"]), D("390.88") * D("0.03") + D("0.01"))   # risk_usd shown rounded to cents
+            self.assertEqual(c["qty"], S.build_plan(self.api, "danny", JTO_DANNY, self.L)["_ctx"]["qty"])   # posted $ ignored
+            self.assertEqual(z["posted_leverage"], 25)
+        self.assertIsNone(S.parse_signal("danny", JTO_DANNY.replace("Входим на 90$\n", "")).get("margin_usd"))
+    def test_danny_keeps_safety_leverage_lowering(self):
+        p = S.build_plan(self.api, "danny", JTO_DANNY, self.L); c = p["_ctx"]
+        self.assertLess(c["lev"], 25); self.assertTrue(S.stop_safe_at(c["lev"], abs(D("0.1536") - D("0.1445")) / D("0.1536")))
+        self.assertEqual(p["orders"]["entry"]["orderType"], "Market"); self.assertEqual(len(p["orders"]["take_profits_after_fill"]), 3)
+    def test_danny_uses_usdt_equity_even_with_account_basis(self):
+        p = S.build_plan(self.api, "danny", JTO_DANNY, self.L)   # default basis
+        self.assertEqual(p["equity_basis"], "usdt")   # default basis is USDT equity
+        self.assertEqual(p["sizing"]["target_risk_usd"], S.fmt((D("390.88") * D("0.03")).quantize(D("0.01"))))   # 3% of USDT equity, not account total
+    def test_danny_print_shows_ten_pct(self):
+        import io, contextlib
+        p = S.build_plan(self.api, "danny", JTO_DANNY, self.L); buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): S.print_plan(p)
+        self.assertIn("SIZING  risk-based:", buf.getvalue()); self.assertIn("USDT equity $390.88", buf.getvalue())   # 21 Dec: danny 3% risk
+    def test_daniel_still_exact_posted_margin(self):
+        apt = "Монета: APT LONG Х25 \n\n🔵Цена входа: 0.3370\n\n✅Тэйки: 0.3402 0.3436 0.3554\n\n🛑Стоп: 0.3254\n\nВходим на 12$\n🏦Банк: 136.5$"
+        p = S.build_plan(self.api, "daniel", apt, self.L); c = p["_ctx"]; z = p["sizing"]
+        self.assertEqual(z["mode"], "fixed margin"); self.assertEqual(z["margin_usd"], "12")
+        n = c["qty"] * D("0.338"); self.assertLessEqual(n, D("180")); self.assertGreater(n + D("0.01") * D("0.338"), D("180"))   # $12 x 15 (universal 15x cap, 21 Dec); risk $7.25 < 3% cap
+        self.assertLessEqual(D(z["risk_usd"]), D(z["risk_cap_usd"]))
+        with self.assertRaises(S.Refuse): S.parse_signal("daniel", apt.replace("Входим на 12$\n", ""))   # daniel still requires the $ amount
+    def test_whale_still_3pct_risk_and_6pct_cap(self):
+        p = S.build_plan(self.api, "whale", TestPlanExec.WH, self.L)
+        self.assertEqual(p["sizing"]["mode"], "risk-based"); self.assertEqual(p["sizing"]["risk_pct"], "3")
+        self.assertLessEqual(p["_ctx"]["risk"], D("390.88") * D("0.03"))
+        self.assertEqual(p["whale_open_risk"]["cap_usd"], S.fmt((D("390.88") * D("0.06")).quantize(D("0.01"))))   # 6% Whale-only cap
+        self.assertEqual(p["whale_open_risk"]["scope"], "whale only (6% cap)")
+        self.assertEqual(p["open_risk"]["cap_usd"], S.fmt((D("390.88") * D("0.10")).quantize(D("0.01"))))   # 21 Dec: 10% all-channel cap

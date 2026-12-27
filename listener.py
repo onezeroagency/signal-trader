@@ -43,7 +43,7 @@ CONN_PATHS = [p.strip() for p in os.environ.get("LISTENER_CONN_PATHS", "ws,proxy
 _path_idx = 0
 _client = None
 DANNY_CHAT_ID = -1003812270579   # "DANNY LIVE | VIP марафон"
-MAX_AGE_S = int(os.environ.get("LISTENER_MAX_AGE_S", "21600"))   # late signals still go to signal_exec, whose price check (<=0.5% past entry, not past TP1/stop) decides; only >6h old is skipped
+MAX_AGE_S = int(os.environ.get("LISTENER_MAX_AGE_S", "1800"))   # 23 Dec 2026: 30 min (was 6h); signal_exec also checks 1m candles since the post (--posted-ms)   # late signals still go to signal_exec, whose price check (<=0.5% past entry, not past TP1/stop) decides; only >6h old is skipped
 DRY = os.environ.get("LISTENER_DRY") == "1"
 CONFIG = os.path.join(DATA, "config.json")
 STATE = os.path.join(DATA, "state.json")
@@ -203,6 +203,8 @@ async def process(channel, chat_id, msg_id, text, date, edited=False, now=None):
         async with exec_lock:
             mode = "plan" if DRY else "execute"
             extra = ["--equity-basis", "usdt"] if channel == "whale" else []
+            _d = date if date.tzinfo else date.replace(tzinfo=timezone.utc)
+            extra = extra + ["--posted-ms", str(int(_d.timestamp() * 1000))]
             rc, human, xj = await loop.run_in_executor(None, run_exec, [mode, "--channel", channel] + extra, text, 180)
         res = (xj or {}).get("result")
         if DRY: action = "dry_run_plan_only"

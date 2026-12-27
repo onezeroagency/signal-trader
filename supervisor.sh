@@ -25,7 +25,7 @@ exec 9>/tmp/tg_supervisor.lock
 flock -n 9 || exit 0
 mkdir -p "$DIR/logs"
 LPID=""; MPID=""; BPID=""; LSTART=0; LAST_M=0; LAST_B=0; PREV=$(date +%s)
-slog() { echo "$(date '+%F %T') supervisor: $*" >> "$DIR/supervisor.log"; }
+slog() { echo "$(date '+%F %T') supervisor: $*" | tee -a "$DIR/supervisor.log"; }   # also stdout so Render's Logs tab shows it
 trim() { f="$1"; sz=$(timeout 10 stat -c %s "$f" 2>/dev/null) || return 0; [ "${sz:-0}" -gt 5000000 ] && { timeout 30 tail -c 1000000 "$f" > "/tmp/tg_trim.tmp" && timeout 30 cp -f /tmp/tg_trim.tmp "$f"; rm -f /tmp/tg_trim.tmp; }; return 0; }
 backup() {   # best effort, never blocks the supervisor loop (runs in background, every call time-limited)
   [ -d "$STORE_TRADING" ] || return 0      # no store (e.g. Render): skip
@@ -50,6 +50,10 @@ start_listener() {
   ( cd "$CODE" && exec python3 "$CODE/listener.py" >> "$DIR/listener.out" 2>&1 9>&- ) &
   LPID=$!; LSTART=$(date +%s)
 }
+# Stream listener output to stdout for Render's Logs tab (listener.py logs to listener.log; its stdout/stderr go to listener.out).
+# 9>&-: the tail must never inherit the supervisor flock.
+touch "$DIR/listener.log" "$DIR/listener.out"
+tail -n 20 -F "$DIR/listener.log" "$DIR/listener.out" 2>/dev/null 9>&- &
 slog "supervisor up (pid $$; heartbeat stale>${HB_STALE}s, telegram stale>${TG_STALE}s, tick ${TICK}s)"
 while true; do
   now=$(date +%s)

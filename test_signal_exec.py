@@ -239,12 +239,12 @@ class TestPlanExec(unittest.TestCase):
             # TP1 fills -> stop to entry (actual avg fill)
             self.api.orders[t["link"] + "-tp1"].update(orderStatus="Filled"); self.api.pos["JUPUSDT"]["size"] = "871"; self.api.last["JUPUSDT"] = D("0.2030")
             S.run_manage(self.api, L, False)
-            # 16 Dec 2026: daniel keeps the original stop after TP1 ...
-            self.assertFalse(any(w[0] == "stop" for w in self.api.writes)); self.assertFalse(L.trades[0].get("be_moved"))
-            # ... and moves it to the bare average entry (0.2005) once TP2 fills
+            # 30 Dec 2026: daniel moves to fee-inclusive break-even (0.2009) after TP1, without waiting for TP2
+            self.assertNotEqual(self.api.orders[t["link"] + "-tp2"]["orderStatus"], "Filled")
+            stops = [w[1] for w in self.api.writes if w[0] == "stop"]; self.assertEqual(len(stops), 1); self.assertEqual(stops[0]["stopLoss"], "0.2009"); self.assertTrue(L.trades[0]["be_moved"])
+            self.assertEqual(stops[0]["slTriggerBy"], "MarkPrice")
             self.api.orders[t["link"] + "-tp2"].update(orderStatus="Filled"); self.api.pos["JUPUSDT"]["size"] = "248"
-            S.run_manage(self.api, L, False)
-            stops = [w[1] for w in self.api.writes if w[0] == "stop"]; self.assertEqual(len(stops), 1); self.assertEqual(stops[0]["stopLoss"], "0.2005"); self.assertTrue(L.trades[0]["be_moved"])
+            S.run_manage(self.api, L, False)   # TP2 does not move the stop again
             S.run_manage(self.api, L, False); self.assertEqual(len([w for w in self.api.writes if w[0] == "stop"]), 1)
             # position closes -> P&L recorded
             del self.api.pos["JUPUSDT"]; self.api.closed = [{"createdTime": str(L.trades[0]["created_ms"] + 5000), "closedPnl": "1.25", "avgExitPrice": "0.205"}, {"createdTime": str(L.trades[0]["created_ms"] + 9000), "closedPnl": "-0.05"}]
@@ -426,8 +426,8 @@ class TestFeeBreakeven(unittest.TestCase):
             pub, rc = S.run_execute(self.api, channel, text, L); assert (rc, pub["result"]) == (0, "placed"), pub
             t = L.trades[-1]
         self.api.orders[t["link"] + "-tp1"].update(orderStatus="Filled")
-        # 16 Dec 2026 rule: daniel/danny keep the original stop until TP2 fills
-        if upto_tp2 and channel in ("danny", "daniel"): self.api.orders[t["link"] + "-tp2"].update(orderStatus="Filled")
+        # 30 Dec 2026 rule: all channels move to fee-inclusive BE after TP1; daniel tests fill only TP1
+        if upto_tp2 and channel == "danny": self.api.orders[t["link"] + "-tp2"].update(orderStatus="Filled")
         return t
     def _stops(self): return [w[1]["stopLoss"] for w in self.api.writes if w[0] == "stop"]
     def test_long_calc_rounds_up(self):
@@ -438,15 +438,16 @@ class TestFeeBreakeven(unittest.TestCase):
         self.assertEqual(S.fee_breakeven(D("0.30500107"), False, D("0.0001")), D("0.3045"))  # GRASS
         self.assertEqual(S.fee_breakeven(D("47300"), False, D("0.1")), D("47224.3"))      # 0.05% buffer (23 Dec): 47224.31.., down
     def test_manage_long_moves_to_fee_be(self):
-        # updated for the 16 Dec 2026 rule: daniel keeps the original stop after TP1, then moves to the BARE entry after TP2
+        # 30 Dec 2026 rule: daniel moves to fee-inclusive BE after TP1, same as danny and whale
         t = self._open("daniel", JUP, upto_tp2=False); self.api.last["JUPUSDT"] = D("0.2030")
-        with mk_ledger(self.tmp) as L:
+        self.api.orders[t["link"] + "-tp1"].update(orderStatus="New")
+        with mk_ledger(self.tmp) as L:   # no target filled yet -> keep the original stop
             S.run_manage(self.api, L, False); self.assertEqual(self._stops(), []); self.assertFalse(L.trades[0].get("be_moved"))
-        self.api.orders[t["link"] + "-tp2"].update(orderStatus="Filled")
+        self.api.orders[t["link"] + "-tp1"].update(orderStatus="Filled")
         with mk_ledger(self.tmp) as L:
             n, acts = S.run_manage(self.api, L, False)
-            self.assertEqual(self._stops(), ["0.2005"]); self.assertTrue(L.trades[0]["be_moved"]); self.assertEqual(L.trades[0]["be_price"], "0.2005")
-        self.assertTrue(any("bare entry 0.2005" in a for a in acts), acts)
+            self.assertEqual(self._stops(), ["0.2009"]); self.assertTrue(L.trades[0]["be_moved"]); self.assertEqual(L.trades[0]["be_price"], "0.2009")
+        self.assertTrue(any("TP1 filled -> stop moved to fee-inclusive break-even 0.2009" in a for a in acts), acts)
     def test_manage_short_moves_to_fee_be(self):
         t = self._open("danny", GRASS_3051)
         avg = D(self.api.pos["GRASSUSDT"]["avgPrice"]); self.api.last["GRASSUSDT"] = D("0.3037")
@@ -456,7 +457,8 @@ class TestFeeBreakeven(unittest.TestCase):
     def test_fallback_to_bare_entry_long(self):
         t = self._open("daniel", JUP); self.api.last["JUPUSDT"] = D("0.2007")   # between bare 0.2005 and fee BE 0.2009
         with mk_ledger(self.tmp) as L: n, acts = S.run_manage(self.api, L, False); self.assertTrue(L.trades[0]["be_moved"])
-        self.assertEqual(self._stops(), ["0.2005"])   # 16 Dec: daniel -> bare entry after TP2
+        self.assertEqual(self._stops(), ["0.2005"])   # 30 Dec: daniel falls back to bare entry after TP1 only when fee BE is invalid
+        self.assertTrue(any("falling back to bare entry" in a for a in acts), acts)
     def test_fallback_to_bare_entry_short(self):
         t = self._open("danny", GRASS_3051)
         avg = D(self.api.pos["GRASSUSDT"]["avgPrice"]); self.api.last["GRASSUSDT"] = avg - D("0.0002")   # between fee BE and bare entry
@@ -469,10 +471,51 @@ class TestFeeBreakeven(unittest.TestCase):
         self.assertEqual(self._stops(), []); self.assertTrue(any("keeping current stop" in a for a in acts), acts)
         self.api.last["JUPUSDT"] = D("0.2030")   # price recovers -> next run applies the fee BE
         with mk_ledger(self.tmp) as L: S.run_manage(self.api, L, False); self.assertTrue(L.trades[0]["be_moved"])
-        self.assertEqual(self._stops(), ["0.2005"])   # 16 Dec: daniel -> bare entry
+        self.assertEqual(self._stops(), ["0.2009"])   # 30 Dec: daniel -> fee-inclusive BE after TP1
     def test_plan_text_describes_fee_be(self):
         with mk_ledger(self.tmp) as L: p = S.build_plan(self.api, "daniel", JUP, L)
-        self.assertIn("bare average fill", p["orders"]["after_TP2_fills"]["stopLoss"])   # Daniel moves to bare entry after TP2
+        self.assertNotIn("after_TP2_fills", p["orders"])
+        self.assertIn("fee-inclusive break-even", p["orders"]["after_TP1_fills"]["stopLoss"])   # 30 Dec: Daniel moves to fee BE after TP1
+
+    def _daniel_short(self):
+        self.api.last["JUPUSDT"] = D("0.20015")
+        short = "Монета: JUP SHORT X25\nЦена входа: 0.2011\nТэйки: 0.1970 0.1950 0.1900\nСтоп: 0.2080\nВходим на 10$"
+        t = self._open("daniel", short, upto_tp2=False)
+        self.api.pos["JUPUSDT"]["avgPrice"] = "0.20015"
+        return t
+    def test_daniel_short_moves_to_fee_be_after_tp1(self):
+        t = self._daniel_short(); self.api.last["JUPUSDT"] = D("0.1980")
+        with mk_ledger(self.tmp) as L:
+            S.run_manage(self.api, L, True)
+            self.assertEqual(self._stops(), []); self.assertFalse(L.trades[0].get("be_moved"))
+            S.run_manage(self.api, L, False); self.assertTrue(L.trades[0]["be_moved"])
+            S.run_manage(self.api, L, False)
+        # 0.20015 * (1 - 0.0011 - 0.0005) = 0.19982976 -> rounded down to 0.1998
+        self.assertEqual(self._stops(), ["0.1998"]); self.assertNotEqual(self.api.orders[t["link"] + "-tp2"]["orderStatus"], "Filled")
+    def test_daniel_short_fallback_to_bare_entry_after_tp1(self):
+        self._daniel_short(); self.api.last["JUPUSDT"] = D("0.1999")   # between fee BE 0.1998 and bare entry
+        with mk_ledger(self.tmp) as L:
+            n, acts = S.run_manage(self.api, L, False); self.assertTrue(L.trades[0]["be_moved"])
+        self.assertEqual(self._stops(), [S.fmt(S.round_tick(D("0.20015"), D("0.0001")))])
+        self.assertTrue(any("falling back to bare entry" in a for a in acts), acts)
+    def test_daniel_short_keeps_stop_when_even_bare_entry_invalid(self):
+        self._daniel_short(); self.api.last["JUPUSDT"] = D("0.2010")
+        with mk_ledger(self.tmp) as L:
+            n, acts = S.run_manage(self.api, L, False); self.assertFalse(L.trades[0]["be_moved"])
+            self.assertEqual(self._stops(), [])
+            self.api.last["JUPUSDT"] = D("0.1980")
+            S.run_manage(self.api, L, False); self.assertTrue(L.trades[0]["be_moved"])
+        self.assertEqual(self._stops(), ["0.1998"])
+    def test_other_channels_still_move_to_fee_be_after_tp1(self):
+        for ch in ("danny", "whale"):
+            with self.subTest(channel=ch):
+                self.setUp()
+                text = JUP if ch == "danny" else "LONG $JUP\nEntry: 0.2005\nTP1: 0.2030\nTP2: 0.2050\nTP3: 0.2121\nSL: 0.1942"
+                self._open(ch, text, upto_tp2=False); self.api.last["JUPUSDT"] = D("0.2030")
+                with mk_ledger(self.tmp) as L:
+                    avg = D(self.api.pos["JUPUSDT"]["avgPrice"])
+                    S.run_manage(self.api, L, False); self.assertTrue(L.trades[0]["be_moved"])
+                self.assertEqual(self._stops(), [S.fmt(S.fee_breakeven(avg, True, D("0.0001")))])
 
 
 class TestWhaleCap17Dec(unittest.TestCase):

@@ -42,10 +42,10 @@ MAX_TOTAL_OPEN_RISK_PCT = D("0.10")   # 21 Dec 2026 (Ilja): hard 10% portfolio-w
 WHALE_MARGIN_FRAC = D("0.20"); LOSS_STREAK_N = 3
 MAX_LEVERAGE = 15           # 21 Dec 2026 (Ilja): universal max leverage cap across all channels
 LIQ_MMR = D("0.005")        # maintenance-margin allowance in the conservative liquidation estimate 1/lev - 0.005
-# Fee-inclusive break-even after TP1 (Whale + Danny as of 21 Dec 2026): market entry taker fee + market stop taker fee + slippage buffer
+# Fee-inclusive break-even after TP1 (all three channels as of 30 Dec 2026): market entry taker fee + market stop taker fee + slippage buffer
 BE_ENTRY_FEE = D("0.00055"); BE_STOP_FEE = D("0.00055"); BE_FEES = BE_ENTRY_FEE + BE_STOP_FEE
-# 21 Dec 2026 (Ilja): DANNY LIVE now moves to fee-inclusive BE after TP1 (matching Whale); only Daniel waits for TP2 -> bare entry
-BARE_BE_CHANNELS = {"daniel"}
+# 30 Dec 2026 (Ilja): Daniel also moves to fee-inclusive BE after TP1 (matching Whale + DANNY LIVE); formerly waited for TP2 -> bare entry
+BARE_BE_CHANNELS = set()
 BE_BUFFER_PCT = D("0.0005")   # 23 Dec 2026 audit: slippage buffer = max(1 tick, 0.05% of the average fill) (was 0.02%, too thin on illiquid alts)
 # 23 Dec 2026 audit (safe bug fixes, no strategy change)
 SIGNAL_MAX_AGE_MS = 30 * 60 * 1000      # signals older than 30 min are skipped (was 6h in the listener)
@@ -935,7 +935,7 @@ def manage_trade(api, t, dry, ts, acts):
             if not t.get("tps_placed"):
                 place_tps(api, t, inst, t["filled_qty"], dry, acts)
             _tps = t.get("tp_orders") or []
-            # 21 Dec 2026 (Ilja): Whale + DANNY LIVE move to fee-inclusive BE after TP1; only Daniel waits until TP2 -> bare entry
+            # 30 Dec 2026 (Ilja): Whale, DANNY LIVE and Daniel move to fee-inclusive BE after TP1
             _idx = 1 if (t.get("channel") in BARE_BE_CHANNELS and len(_tps) > 1) else 0
             _tp_lbl = "TP%d" % (_idx + 1)
             tp1 = _tps[_idx] if _tps else None
